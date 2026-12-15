@@ -10,7 +10,7 @@ Include the intended instruments and no vocals in the style.
 ./target/release/yue2_rs plan --request work/instrumental.json --output outputs/planning
 ./target/release/examples/music_tools instrumentalize outputs/planning/score.abc \
   --output outputs/conversion
-./target/release/yue2_rs generate --request work/instrumental.json \
+./target/release/yue2_rs generate --request work/instrumental.json --ode-steps 16 \
   --abc-file outputs/conversion/score.abc --output outputs/instrumental
 ./target/release/examples/music_tools listen outputs/instrumental --output outputs/listen
 ```

@@ -7,7 +7,7 @@ chord symbols explicitly; `cot: "melody"` does not strip supplied chords:
 ./target/release/examples/music_tools inspect work/reference.abc --output work/source-check.json
 ./target/release/examples/music_tools strip-chords work/reference.abc work/melody.abc
 ./target/release/yue2_rs generate --request work/cover.json --cot melody \
-  --abc-file work/melody.abc --output outputs/cover
+  --ode-steps 16 --abc-file work/melody.abc --output outputs/cover
 ```
 
 Chord removal keeps both melodies by default. Select `--keep-voice Vocal` or `Ins`

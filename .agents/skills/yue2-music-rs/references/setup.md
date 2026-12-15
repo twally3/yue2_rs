@@ -1,16 +1,33 @@
 # Native macOS setup
 
-Find the `yue2_rs` checkout containing `Cargo.toml`, `src/` and this skill. All
-commands in these references run from that repository root. Do not assume the
-current directory is the skill folder or that an installed skill includes models.
-
-Build the CLI and the CPU-only skill helpers with Rust and Apple's Command Line Tools:
+Everything runs from the `yue2_rs` checkout root. The generator is
+`./target/release/yue2_rs` and the score helper is
+`./target/release/examples/music_tools`. The generator is required; the helper is
+optional. Check both before using either:
 
 ```sh
-cargo build --release --bins --examples
+test -x ./target/release/yue2_rs || { echo "generator missing"; false; }
+test -x ./target/release/examples/music_tools || echo "helper not built"
 ./target/release/yue2_rs --help
-./target/release/examples/music_tools --help
 ```
+
+If the generator is missing, stop and ask the user to build it
+(`cargo build --release`) or to move to the checkout root. Do not search for
+another checkout, clone one, or reach for a globally installed binary. If only the
+helper is missing, generation still works; skip the helper steps and offer
+`cargo build --release --example music_tools`. The build needs Rust and Apple's
+Command Line Tools and is macOS only: it compiles Metal shaders and links
+Foundation, Metal and MetalPerformanceShaders. `music_tools` is an example target,
+so `cargo install` does not place it anywhere; the built path above is the
+supported way to call it.
+
+## Workspace
+
+The CLI keeps its checkpoint cache in `models/` under the current working directory
+and resolves relative `--request`, `--abc-file`, `--plan`, `--latent` and `--output`
+paths the same way, so working from the checkout root is what keeps downloads and
+renders in one place. `target/`, `models/` and `outputs/` are gitignored; keep the
+`work/` request and edit files out of commits.
 
 The default inference backend is Metal/MPS plus Accelerate. MPSGraph decodes the
 FP32 VAE on the GPU. `YUE2_BACKEND=cpu` is the diagnostic CPU fallback. The skill
