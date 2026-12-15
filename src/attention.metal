@@ -43,6 +43,7 @@ kernel void attention_softmax(device float *scores [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     maximum=reduction[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float total=0;
     for (uint i=lane;i<p.keys;i+=256) {
         float v=i<visible ? exp(data[i]*p.scale-maximum) : 0;
@@ -136,7 +137,7 @@ kernel void pointwise(device float *a [[buffer(0)]],
         a[i]=rounded(activated*rounded(b[i]));
     } else a[i]=rounded(a[i]+rounded(b[i]));
 }
-struct MergeShape { uint rows, prefix, kv, dim; };
+struct MergeShape { uint rows, prefix, kv, dim, packed; };
 kernel void merge_keys_values(device const ushort *prefix [[buffer(0)]],
                               device const float *key [[buffer(1)]],
                               device const float *value [[buffer(2)]],
@@ -147,13 +148,22 @@ kernel void merge_keys_values(device const ushort *prefix [[buffer(0)]],
     uint keys=p.prefix+p.rows;
     if (i>=p.kv*keys*p.dim) return;
     uint d=i%p.dim, r=(i/p.dim)%keys, head=i/(p.dim*keys);
+    ushort k,v;
     if (r<p.prefix) {
         uint source=r*p.kv*p.dim+head*p.dim+d;
-        packed_key[i]=as_type<float>(uint(prefix[source])<<16);
-        packed_value[i]=as_type<float>(uint(prefix[p.prefix*p.kv*p.dim+source])<<16);
+        k=prefix[source];
+        v=prefix[p.prefix*p.kv*p.dim+source];
     } else {
         uint source=(r-p.prefix)*p.kv*p.dim+head*p.dim+d;
-        packed_key[i]=key[source]; packed_value[i]=rounded(value[source]);
+        k=ushort(as_type<uint>(key[source])>>16);
+        v=ushort(as_type<uint>(rounded(value[source]))>>16);
+    }
+    if (p.packed) {
+        ((device ushort *)packed_key)[i]=k;
+        ((device ushort *)packed_value)[i]=v;
+    } else {
+        packed_key[i]=as_type<float>(uint(k)<<16);
+        packed_value[i]=as_type<float>(uint(v)<<16);
     }
 }
 
@@ -176,6 +186,26 @@ kernel void convert_weight(device const uchar *raw [[buffer(0)]],
 }
 
 struct VectorShape { uint rows, cols, dtype, bf16; };
+// One 32-lane SIMD group owns a row. Each lane accumulates four adjacent
+// columns with the same stride and reduction tree as weight_vector's 128
+// scalar threads, without staging partial sums in threadgroup memory.
+kernel void bf16_vector(device const ushort4 *weight [[buffer(0)]],
+                        device const float4 *input [[buffer(1)]],
+                        device float *output [[buffer(2)]],
+                        constant VectorShape &p [[buffer(3)]],
+                        uint thread_id [[thread_position_in_grid]]) {
+    uint row=thread_id/32, lane=thread_id%32, width=p.cols/4;
+    if (row>=p.rows) return;
+    float4 sum=0;
+    for (uint i=lane;i<width;i+=32) {
+        float4 w=as_type<float4>(uint4(weight[row*width+i])<<16);
+        sum+=w*input[i];
+    }
+    for (ushort span=16;span>0;span>>=1)
+        sum+=simd_shuffle_down(sum,span);
+    if (lane==0) output[row]=(sum.x+sum.z)+(sum.y+sum.w);
+}
+
 kernel void weight_vector(device const uchar *weight [[buffer(0)]],
                           device const float *input [[buffer(1)]],
                           device float *output [[buffer(2)]],
@@ -203,98 +233,58 @@ kernel void weight_vector(device const uchar *weight [[buffer(0)]],
 }
 
 struct CachedAttentionShape { uint keys, capacity, heads, kv, dim, groups; float scale; };
-kernel void cached_attention(device const float *query [[buffer(0)]],
-                             device const ushort *context [[buffer(1)]],
-                             device float *output [[buffer(2)]],
-                             constant CachedAttentionShape &p [[buffer(3)]],
-                             uint head [[threadgroup_position_in_grid]],
-                             uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float scores[4096];
-    threadgroup float reduction[256];
-    uint base=(head/p.groups)*p.capacity*p.dim;
-    float maximum=-INFINITY;
-    for (uint row=lane;row<p.keys;row+=256) {
-        float sum=0;
-        for (uint d=0;d<p.dim;++d)
-            sum+=query[head*p.dim+d]*as_type<float>(uint(context[base+row*p.dim+d])<<16);
-        scores[row]=sum*p.scale;
-        maximum=max(maximum,scores[row]);
-    }
-    reduction[lane]=maximum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint span=128;span>0;span>>=1) {
-        if (lane<span) reduction[lane]=max(reduction[lane],reduction[lane+span]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    maximum=reduction[0];
-    float total=0;
-    for (uint row=lane;row<p.keys;row+=256) { scores[row]=exp(scores[row]-maximum);total+=scores[row]; }
-    reduction[lane]=total;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint span=128;span>0;span>>=1) {
-        if (lane<span) reduction[lane]+=reduction[lane+span];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    total=reduction[0];
-    for (uint row=lane;row<p.keys;row+=256) scores[row]/=total;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane<p.dim) {
-        uint value_base=p.kv*p.capacity*p.dim+base+lane;
-        float sum=0;
-        for (uint row=0;row<p.keys;++row)
-            sum+=scores[row]*as_type<float>(uint(context[value_base+row*p.dim])<<16);
-        output[head*p.dim+lane]=rounded(sum);
-    }
-}
-
-// Split long single-query attention into bounded 1024-key partitions. Each
+// Give each lane one key, so more groups can work on the same head. Each
 // partition retains its own softmax maximum, sum and unnormalised value sum;
 // a second kernel merges them with a numerically stable global softmax.
-kernel void cached_attention_parts(device const float *query [[buffer(0)]],
-                                   device const ushort *context [[buffer(1)]],
-                                   device float *partials [[buffer(2)]],
-                                   constant CachedAttentionShape &p [[buffer(3)]],
-                                   uint2 group [[threadgroup_position_in_grid]],
-                                   uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup float scores[1024];
+kernel void cached_attention(device const float *query [[buffer(0)]],
+                             device const ushort *context [[buffer(1)]],
+                             device float *partials [[buffer(2)]],
+                             constant CachedAttentionShape &p [[buffer(3)]],
+                             uint2 group [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup float scores[256];
     threadgroup float reduction[256];
-    uint head=group.x, part=group.y, start=part*1024;
-    uint rows=min(1024u,p.keys-start), parts=(p.keys+1023)/1024;
+    uint head=group.x, part=group.y, start=part*256;
+    uint rows=min(256u,p.keys-start), parts=(p.keys+255)/256;
     uint base=(head/p.groups)*p.capacity*p.dim;
-    float maximum=-INFINITY;
-    for (uint row=lane;row<rows;row+=256) {
+    float score=-INFINITY;
+    if (lane<rows) {
         float sum=0;
         for (uint d=0;d<p.dim;++d)
-            sum+=query[head*p.dim+d]*as_type<float>(uint(context[base+(start+row)*p.dim+d])<<16);
-        scores[row]=sum*p.scale;
-        maximum=max(maximum,scores[row]);
+            sum+=query[head*p.dim+d]*as_type<float>(uint(context[base+(start+lane)*p.dim+d])<<16);
+        score=sum*p.scale;
     }
-    reduction[lane]=maximum;
+    reduction[lane]=score;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint span=128;span>0;span>>=1) {
         if (lane<span) reduction[lane]=max(reduction[lane],reduction[lane+span]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    maximum=reduction[0];
-    float total=0;
-    for (uint row=lane;row<rows;row+=256) {
-        scores[row]=exp(scores[row]-maximum);
-        total+=scores[row];
-    }
-    reduction[lane]=total;
+    float maximum=reduction[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    scores[lane]=exp(score-maximum);
+    reduction[lane]=scores[lane];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint span=128;span>0;span>>=1) {
         if (lane<span) reduction[lane]+=reduction[lane+span];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint output=(head*parts+part)*(p.dim+2);
-    if (lane==0) { partials[output]=maximum;partials[output+1]=reduction[0]; }
+    if (parts==1) {
+        // Short contexts write the final result directly without a merge.
+        scores[lane]/=reduction[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (lane==0) {
+        partials[output]=maximum;
+        partials[output+1]=reduction[0];
+    }
     if (lane<p.dim) {
         uint value_base=p.kv*p.capacity*p.dim+base+lane;
         float sum=0;
         for (uint row=0;row<rows;++row)
             sum+=scores[row]*as_type<float>(uint(context[value_base+(start+row)*p.dim])<<16);
-        partials[output+2+lane]=sum;
+        if (parts==1) partials[head*p.dim+lane]=rounded(sum);
+        else partials[output+2+lane]=sum;
     }
 }
 kernel void cached_attention_merge(device const float *partials [[buffer(0)]],
@@ -303,7 +293,7 @@ kernel void cached_attention_merge(device const float *partials [[buffer(0)]],
                                    uint head [[threadgroup_position_in_grid]],
                                    uint lane [[thread_index_in_threadgroup]]) {
     if (lane>=p.dim) return;
-    uint parts=(p.keys+1023)/1024, stride=p.dim+2, base=head*parts*stride;
+    uint parts=(p.keys+255)/256, stride=p.dim+2, base=head*parts*stride;
     float maximum=-INFINITY;
     for (uint part=0;part<parts;++part) maximum=max(maximum,partials[base+part*stride]);
     float total=0,sum=0;
@@ -330,4 +320,19 @@ kernel void append_context(device const float *key [[buffer(0)]],
     context[p.kv*p.capacity*p.dim+base]=ushort(as_type<uint>(v)>>16);
     shadow[p.layer*2*p.kv*p.dim+i]=k;
     shadow[(p.layer*2+1)*p.kv*p.dim+i]=v;
+}
+
+kernel void pack_bf16(device const float *input [[buffer(0)]],
+                      device ushort *output [[buffer(1)]],
+                      constant AttentionShape &p [[buffer(2)]],
+                      uint i [[thread_position_in_grid]]) {
+    uint d=i%p.dim,r=(i/p.dim)%p.rows,h=i/(p.dim*p.rows);
+    output[i]=ushort(as_type<uint>(input[(r*p.heads+h)*p.dim+d])>>16);
+}
+kernel void unpack_bf16(device const ushort *input [[buffer(0)]],
+                        device float *output [[buffer(1)]],
+                        constant AttentionShape &p [[buffer(2)]],
+                        uint i [[thread_position_in_grid]]) {
+    uint d=i%p.dim,r=(i/p.dim)%p.rows,h=i/(p.dim*p.rows);
+    output[(r*p.heads+h)*p.dim+d]=as_type<float>(uint(input[i])<<16);
 }

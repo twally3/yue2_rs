@@ -15,7 +15,7 @@ pub fn run(default_command: &str) -> Result<i32> {
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!(
-                "YuE2 native macOS inference\n\nUsage: yue2_rs [generate|plan|decode] --output PATH [OPTIONS]\n\n  --request FILE          JSON song request (default examples/song.json)\n  --abc-file FILE         External ABC score\n  --cot full|melody|off    Symbolic planning mode\n  --model PATH_OR_ID      YuE2-3B checkpoint (default m-a-p/YuE2-3B)\n  --vae PATH_OR_ID        Stereo VAE checkpoint (default m-a-p/YuE2-Vae)\n  --revision COMMIT       Pin the transformer revision\n  --vae-revision COMMIT   Pin the VAE revision\n  --seed INTEGER          Request-local seed\n  --config FILE           Native generation configuration overrides\n  --plan DIRECTORY        Restore an exact saved plan for generation\n  --latent FILE           FP32 latent.npy for decode\n  --vae-core-frames N      Decoder tile size (default 512)\n\nRun cargo run --release --example generate -- --output outputs/create"
+                "YuE2 native macOS inference\n\nUsage: yue2_rs [generate|plan|decode] --output PATH [OPTIONS]\n\n  --request FILE          JSON song request (default examples/song.json)\n  --abc-file FILE         External ABC score\n  --cot full|melody|off    Symbolic planning mode\n  --model PATH_OR_ID      YuE2-3B checkpoint (default m-a-p/YuE2-3B)\n  --vae PATH_OR_ID        Stereo VAE checkpoint (default m-a-p/YuE2-Vae)\n  --revision COMMIT       Pin the transformer revision\n  --vae-revision COMMIT   Pin the VAE revision\n  --seed INTEGER          Request-local seed\n  --config FILE           Native generation configuration overrides\n  --ode-steps N           Acoustic midpoint steps (overrides config, default 32)\n  --plan DIRECTORY        Restore an exact saved plan for generation\n  --latent FILE           FP32 latent.npy for decode\n  --vae-core-frames N      Decoder tile size (default 512)\n\nRun cargo run --release --example generate -- --output outputs/create"
             );
             return Ok(0);
         }
@@ -28,6 +28,7 @@ pub fn run(default_command: &str) -> Result<i32> {
             "--vae",
             "--seed",
             "--config",
+            "--ode-steps",
             "--plan",
             "--latent",
             "--vae-core-frames",
@@ -44,6 +45,14 @@ pub fn run(default_command: &str) -> Result<i32> {
         if flags.insert(arg, value).is_some() {
             return Err(invalid("Duplicate command-line option"));
         }
+    }
+    let ode_steps = flags
+        .get("--ode-steps")
+        .map(|value| value.parse::<std::num::NonZeroUsize>())
+        .transpose()
+        .map_err(|_| invalid("--ode-steps must be a positive integer"))?;
+    if ode_steps.is_some() && command != "generate" {
+        return Err(invalid("--ode-steps applies only to generate"));
     }
     let output = PathBuf::from(
         flags
@@ -109,6 +118,9 @@ pub fn run(default_command: &str) -> Result<i32> {
     if let Some(config) = generation_config {
         pipe.generation_config = config;
     }
+    if let Some(steps) = ode_steps {
+        pipe.generation_config.ode_steps = steps.get();
+    }
     pipe.vae_core_frames = core_frames;
     match command.as_str() {
         "plan" => {
@@ -128,10 +140,7 @@ pub fn run(default_command: &str) -> Result<i32> {
                     ));
                 }
                 let plan = SymbolicPlan::load(saved)?;
-                let semantic = pipe.generate_semantic(plan, None)?;
-                let latent = pipe.synthesize(&semantic)?;
-                let audio = pipe.decode(&latent, false)?;
-                let result = pipe.result(semantic, latent, audio);
+                let result = pipe.render_plan(plan, std::time::Instant::now())?;
                 result.save_artifacts(&output)?;
                 println!("{}", output.join("audio.flac").display());
                 return Ok(i32::from(result.truncated()));

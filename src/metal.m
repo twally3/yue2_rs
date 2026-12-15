@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -26,6 +27,8 @@ static NSMutableDictionary<NSString *, id<MTLBuffer>> *prefixes;
 static size_t prefixBytes, prefixBudget;
 static NSMutableDictionary<NSString *, id<MTLBuffer>> *vectors;
 static size_t vectorBytes, vectorBudget;
+@class Yue2Attention;
+static Yue2Attention *acousticAttention;
 static BOOL vectorMode;
 static size_t weightBytes, weightBudget;
 uint64_t yue2_physical_memory(void) { return NSProcessInfo.processInfo.physicalMemory; }
@@ -40,17 +43,23 @@ static void initialize(void) {
             weights = [NSMutableDictionary new]; prefixes = [NSMutableDictionary new];
             vectors = [NSMutableDictionary new];arContexts=[NSMutableDictionary new];
             vectorBudget=MIN(yue2_physical_memory()/4,device.recommendedMaxWorkingSetSize*3/4);
-            prefixBudget = MIN(device.hasUnifiedMemory ? yue2_physical_memory()/24
-                : device.recommendedMaxWorkingSetSize/10, (size_t)384<<20);
+            prefixBudget = device.hasUnifiedMemory && yue2_physical_memory()>=((size_t)24<<30)
+                ? MIN(yue2_physical_memory()/32,(size_t)1<<30)
+                : MIN(device.hasUnifiedMemory ? yue2_physical_memory()/24
+                    : device.recommendedMaxWorkingSetSize/10,(size_t)384<<20);
             // Growing AR KV caches must not share the small acoustic-prefix
             // budget. Bound them by system/GPU memory, retaining CPU fallback
             // when the complete active caches do not fit.
             arContextBudget = MIN(device.hasUnifiedMemory ? yue2_physical_memory()/16
                 : device.recommendedMaxWorkingSetSize/8, (size_t)3<<30);
             arContextBudget = MIN(arContextBudget,device.recommendedMaxWorkingSetSize/4);
+            // The 28 converted FP32 layers occupy 5.25 GiB and are reused
+            // across all 64 acoustic evaluations. AR and NAR share this budget.
             size_t automatic = device.hasUnifiedMemory
                 ? MIN(yue2_physical_memory()/12, (size_t)2<<30)
                 : MIN(device.recommendedMaxWorkingSetSize/5, (size_t)768<<20);
+            if (device.hasUnifiedMemory && yue2_physical_memory()>=((size_t)24<<30))
+                automatic=MIN(yue2_physical_memory()/4,(size_t)6<<30);
             NSString *setting = NSProcessInfo.processInfo.environment[@"YUE2_GPU_CACHE_MB"];
             weightBudget=automatic;
             if (setting) {
@@ -78,6 +87,7 @@ void yue2_metal_release_model(void) {
     initialize();if (!queue) return;
     [lock lock];
     [weights removeAllObjects];weightBytes=0;[prefixes removeAllObjects];prefixBytes=0;[vectors removeAllObjects];vectorBytes=0;vectorMode=NO;[arContexts removeAllObjects];arContextBytes=0;
+    acousticAttention=nil;
     for (size_t slot=19;slot<52;++slot) buffers[slot]=nil;
     [lock unlock];
 }
@@ -180,7 +190,7 @@ int yue2_metal_gemm(const float *a,const float *b,float *c,
         [lock unlock]; return ok;
     }
 }
-static id<MTLComputePipelineState> packQ,packKV,softmax,unpack,rms,rotary,point,merge,weightConvert,weightVector,cachedAttention,cachedAttentionParts,cachedAttentionMerge,appendContext;
+static id<MTLComputePipelineState> packBF16,unpackBF16,packQ,packKV,softmax,unpack,rms,rotary,point,merge,weightConvert,weightVector,cachedAttention,cachedAttentionMerge,appendContext;
 static BOOL attentionInitialize(void);
 static void dispatch(id<MTLComputeCommandEncoder> encoder,id<MTLComputePipelineState> pipeline,size_t count);
 typedef struct { uint32_t rows,cols,stride,dtype,bf16; } WeightShape;
@@ -238,6 +248,7 @@ int yue2_metal_linear(const float *a,const uint8_t *raw,size_t mapping,
 
 #include "yue2_shader.inc"
 
+static id<MTLComputePipelineState> bf16Vector;
 static BOOL attentionInitialized;
 static BOOL attentionInitialize(void) {
     if (!attentionInitialized) {
@@ -248,6 +259,8 @@ static BOOL attentionInitialize(void) {
         id<MTLLibrary> library=[device newLibraryWithSource:[NSString stringWithUTF8String:yue2_shader]
             options:options error:&error];
         if (library) {
+            packBF16=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"pack_bf16"] error:&error];
+            unpackBF16=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"unpack_bf16"] error:&error];
             packQ=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"pack_queries"] error:&error];
             packKV=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"pack_keys_values"] error:&error];
             softmax=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"attention_softmax"] error:&error];
@@ -258,8 +271,8 @@ static BOOL attentionInitialize(void) {
             merge=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"merge_keys_values"] error:&error];
             weightConvert=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"convert_weight"] error:&error];
             weightVector=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"weight_vector"] error:&error];
+            bf16Vector=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"bf16_vector"] error:&error];
             cachedAttention=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"cached_attention"] error:&error];
-            cachedAttentionParts=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"cached_attention_parts"] error:&error];
             cachedAttentionMerge=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"cached_attention_merge"] error:&error];
             appendContext=[device newComputePipelineStateWithFunction:[library newFunctionWithName:@"append_context"] error:&error];
         }
@@ -369,7 +382,7 @@ typedef struct {
 typedef struct { uint32_t rows,cols; float eps; } NormShape;
 typedef struct { uint32_t rows,heads,dim; float eps; } HeadShape;
 typedef struct { uint32_t count,mode; } PointShape;
-typedef struct { uint32_t rows,prefix,kv,dim; } MergeShape;
+typedef struct { uint32_t rows,prefix,kv,dim,packed; } MergeShape;
 static BOOL encodeNorm(id<MTLCommandBuffer> command,id<MTLBuffer> input,
     id<MTLBuffer> gamma,size_t offset,id<MTLBuffer> output,size_t rows,size_t cols,float eps) {
     id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
@@ -426,9 +439,93 @@ static id<MTLBuffer> prefixBuffer(const GpuLayer *layer,size_t visible,size_t wi
     if (length<=prefixBudget-prefixBytes) { prefixes[key]=data;prefixBytes+=length; }
     return data;
 }
+// Separate norm slices allow several layers to be queued without CPU writes
+// racing a previous layer's reads.
+static id<MTLBuffer> layerNorms(const GpuLayer *layers,size_t count,size_t hidden,size_t dim) {
+    size_t width=hidden*2+dim*2;
+    id<MTLBuffer> gamma=buffer(24,count*width*4,hostStorage());
+    if (!gamma) return nil;
+    float *all=gamma.contents;
+    for (size_t index=0;index<count;++index) {
+        const GpuLayer *layer=layers+index;float *g=all+index*width;
+        memcpy(g,layer->norms[0],hidden*4);memcpy(g+hidden,layer->norms[1],dim*4);
+        memcpy(g+hidden+dim,layer->norms[2],dim*4);memcpy(g+hidden+dim*2,layer->norms[3],hidden*4);
+    }
+    if (gamma.storageMode==MTLStorageModeManaged) [gamma didModifyRange:NSMakeRange(0,count*width*4)];
+    return gamma;
+}
+// One scaled dot product attention graph per acoustic chunk shape.
+// Adjacent query heads sharing K/V are concatenated on the query axis.
+// Each query still attends to the entire key sequence independently.
+@interface Yue2Attention : NSObject
+@property(nonatomic,strong) MPSGraph *graph;
+@property(nonatomic,strong) MPSGraphTensor *q,*k,*v,*out;
+@end
+@implementation Yue2Attention
+@end
+static Yue2Attention *fastAttention(AttentionShape p) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    // Check availability without a dependency on Clang's availability
+    // runtime, since Rust links this object directly.
+    if (![NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){15,0,0}]
+        || ![device supportsFamily:MTLGPUFamilyApple9] || !packBF16 || !unpackBF16
+        || p.dim!=128 || p.rows<256) return nil;
+    @try {
+        NSArray *qs=@[@1,@(p.kv_heads),@(p.groups*p.rows),@(p.dim)];
+        NSArray *ks=@[@1,@(p.kv_heads),@(p.keys),@(p.dim)];
+        if ([acousticAttention.q.shape isEqual:qs] && [acousticAttention.k.shape isEqual:ks])
+            return acousticAttention;
+        Yue2Attention *a=[Yue2Attention new];
+        MPSGraph *g=[MPSGraph new];a.graph=g;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+        a.q=[g placeholderWithShape:qs dataType:MPSDataTypeBFloat16 name:@"q"];
+        a.k=[g placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:@"k"];
+        a.v=[g placeholderWithShape:ks dataType:MPSDataTypeBFloat16 name:@"v"];
+        a.out=[g scaledDotProductAttentionWithQueryTensor:a.q keyTensor:a.k valueTensor:a.v scale:p.scale name:nil];
+#pragma clang diagnostic pop
+        if (!a.out) return nil;
+        acousticAttention=a;
+        return a;
+    } @catch (NSException *error) {
+        fprintf(stderr,"YuE2 attention graph unavailable: %s\n",error.reason.UTF8String);
+    }
+#endif
+    return nil;
+}
+static MPSGraphTensorData *tensorData(id<MTLBuffer> buf, MPSGraphTensor *tensor) {
+    return [[MPSGraphTensorData alloc] initWithMTLBuffer:buf shape:tensor.shape dataType:tensor.dataType];
+}
+static BOOL encodeFastAttention(MPSCommandBuffer *command,Yue2Attention *a,AttentionShape p,
+    id<MTLBuffer> q,id<MTLBuffer> pk,id<MTLBuffer> pv,id<MTLBuffer> out) {
+    size_t count=p.rows*p.heads*p.dim;
+    id<MTLBuffer> pq=buffer(7,count*2,MTLResourceStorageModePrivate);
+    id<MTLBuffer> product=buffer(11,count*2,MTLResourceStorageModePrivate);
+    if (!pq||!product) return NO;
+    id<MTLComputeCommandEncoder> e=[command computeCommandEncoder];
+    if (!e) return NO;
+    [e setBuffer:q offset:0 atIndex:0];[e setBuffer:pq offset:0 atIndex:1];
+    [e setBytes:&p length:sizeof(p) atIndex:2];
+    dispatch(e,packBF16,count);[e endEncoding];
+    @try {
+        [a.graph encodeToCommandBuffer:command
+            feeds:@{a.q:tensorData(pq,a.q),a.k:tensorData(pk,a.k),a.v:tensorData(pv,a.v)}
+            targetOperations:nil resultsDictionary:@{a.out:tensorData(product,a.out)}
+            executionDescriptor:nil];
+    } @catch (NSException *error) {
+        fprintf(stderr,"YuE2 attention graph failed: %s\n",error.reason.UTF8String);
+        return NO;
+    }
+    e=[command computeCommandEncoder];
+    if (!e) return NO;
+    [e setBuffer:product offset:0 atIndex:0];[e setBuffer:out offset:0 atIndex:1];
+    [e setBytes:&p length:sizeof(p) atIndex:2];
+    dispatch(e,unpackBF16,count);[e endEncoding];
+    return YES;
+}
 int yue2_metal_stack(const float *input,float *out,const GpuLayer *layers,size_t count,
     size_t rows,size_t hidden,size_t heads,size_t kv,size_t dim,size_t intermediate,
-    size_t prefix,size_t cache,float eps,const float *cosine,const float *sine) {
+    size_t prefix,size_t cache,float eps,const float *cosine,const float *sine,int allowFused) {
     initialize();if (!queue) return 0;
     @autoreleasepool {
         [lock lock];
@@ -454,19 +551,28 @@ int yue2_metal_stack(const float *input,float *out,const GpuLayer *layers,size_t
         id<MTLBuffer> up=buffer(27,rows*intermediate*4,MTLResourceStorageModePrivate);
         id<MTLBuffer> attended=buffer(28,rows*qwidth*4,MTLResourceStorageModePrivate);
         id<MTLBuffer> projected=buffer(29,rows*hidden*4,MTLResourceStorageModePrivate);
-        id<MTLBuffer> pk=buffer(8,kv*keys*dim*4,MTLResourceStorageModePrivate);
-        id<MTLBuffer> pv=buffer(9,kv*keys*dim*4,MTLResourceStorageModePrivate);
+        AttentionShape shape={(uint32_t)rows,(uint32_t)keys,(uint32_t)heads,(uint32_t)kv,
+            (uint32_t)dim,(uint32_t)(heads/kv),0,0,(uint32_t)((keys+15)&~(size_t)15),-1,1.0f/sqrtf(dim)};
+        Yue2Attention *fast=allowFused ? fastAttention(shape) : nil;
+        size_t packedBytes=kv*keys*dim*(fast ? 2 : 4);
+        id<MTLBuffer> pk=buffer(8,packedBytes,MTLResourceStorageModePrivate);
+        id<MTLBuffer> pv=buffer(9,packedBytes,MTLResourceStorageModePrivate);
         MPSMatrix *cos=matrix(cosine,rows,dim/2,dim/2,YES,30);
         MPSMatrix *sin=matrix(sine,rows,dim/2,dim/2,YES,31);
         MPSMatrix *initial=matrix(input,rows,hidden,hidden,YES,0);
         if (!x||!norm||!q||!k||!v||!gate||!up||!attended||!projected||!pk||!pv||!cos||!sin||!initial) {
             [lock unlock];return 0;
         }
+        id<MTLBuffer> gamma=layerNorms(layers,count,hidden,dim);
+        if (!gamma) { [lock unlock];return 0; }
+        id<MTLCommandBuffer> batch=nil;
         for (size_t index=0;index<count;++index) {
             @autoreleasepool {
                 const GpuLayer *layer=layers+index;
-                id<MTLCommandBuffer> command=[queue commandBuffer];
+                if (!batch) batch=fast ? [MPSCommandBuffer commandBufferFromCommandQueue:queue] : [queue commandBuffer];
+                id<MTLCommandBuffer> command=batch;
                 if (!command) { [lock unlock];return 0; }
+                BOOL staged=NO;
                 MPSMatrix *w[7];NSString *names[7];BOOL admit[7];
                 for (size_t j=0;j<7;++j) {
                     const GpuWeight *spec=&layer->weights[j];admit[j]=NO;
@@ -475,48 +581,46 @@ int yue2_metal_stack(const float *input,float *out,const GpuLayer *layers,size_t
                         spec->rows,spec->cols,command,&name,&admit[j],32+j);
                     names[j]=name;
                     if (!w[j]) { [lock unlock];return 0; }
+                    if (!weights[name]) staged=YES;
                 }
-                id<MTLBuffer> gamma=buffer(24,(hidden*2+dim*2)*4,hostStorage());
+                size_t gammaOffset=index*(hidden*2+dim*2)*4;
                 id<MTLBuffer> base=prefixBuffer(layer,prefix,kwidth,cache,index);
-                if (!gamma||!base) { [lock unlock];return 0; }
-                float *g=gamma.contents;
-                memcpy(g,layer->norms[0],hidden*4);memcpy(g+hidden,layer->norms[1],dim*4);
-                memcpy(g+hidden+dim,layer->norms[2],dim*4);
-                memcpy(g+hidden+dim*2,layer->norms[3],hidden*4);
-                if (gamma.storageMode==MTLStorageModeManaged)
-                    [gamma didModifyRange:NSMakeRange(0,(hidden*2+dim*2)*4)];
+                if (!base) { [lock unlock];return 0; }
                 if (index==0) {
                     id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
                     if (!blit) { [lock unlock];return 0; }
                     [blit copyFromBuffer:initial.data sourceOffset:0 toBuffer:x destinationOffset:0 size:rows*hidden*4];
                     [blit endEncoding];
                 }
-                if (!encodeNorm(command,x,gamma,0,norm,rows,hidden,eps)) { [lock unlock];return 0; }
+                if (!encodeNorm(command,x,gamma,gammaOffset,norm,rows,hidden,eps)) { [lock unlock];return 0; }
                 encodeLinear(command,norm,w[0],q,rows);encodeLinear(command,norm,w[1],k,rows);
                 encodeLinear(command,norm,w[2],v,rows);
-                if (!encodeRotary(command,q,gamma,hidden*4,cos.data,sin.data,rows,heads,dim,eps)
-                    ||!encodeRotary(command,k,gamma,(hidden+dim)*4,cos.data,sin.data,rows,kv,dim,eps)) {
+                if (!encodeRotary(command,q,gamma,gammaOffset+hidden*4,cos.data,sin.data,rows,heads,dim,eps)
+                    ||!encodeRotary(command,k,gamma,gammaOffset+(hidden+dim)*4,cos.data,sin.data,rows,kv,dim,eps)) {
                     [lock unlock];return 0;
                 }
                 id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
                 if (!encoder) { [lock unlock];return 0; }
-                MergeShape mergeShape={(uint32_t)rows,(uint32_t)prefix,(uint32_t)kv,(uint32_t)dim};
+                MergeShape mergeShape={(uint32_t)rows,(uint32_t)prefix,(uint32_t)kv,(uint32_t)dim,fast!=nil};
                 [encoder setBuffer:base offset:0 atIndex:0];[encoder setBuffer:k offset:0 atIndex:1];
                 [encoder setBuffer:v offset:0 atIndex:2];[encoder setBuffer:pk offset:0 atIndex:3];
                 [encoder setBuffer:pv offset:0 atIndex:4];[encoder setBytes:&mergeShape length:sizeof(mergeShape) atIndex:5];
                 dispatch(encoder,merge,kv*keys*dim);[encoder endEncoding];
-                AttentionShape shape={(uint32_t)rows,(uint32_t)keys,(uint32_t)heads,(uint32_t)kv,
-                    (uint32_t)dim,(uint32_t)(heads/kv),0,0,(uint32_t)((keys+15)&~(size_t)15),-1,1.0f/sqrtf(dim)};
-                if (!encodeAttention(command,q,pk,pv,attended,shape)) { [lock unlock];return 0; }
+                BOOL attendedOK=fast ? encodeFastAttention((MPSCommandBuffer *)command,fast,shape,q,pk,pv,attended)
+                    : encodeAttention(command,q,pk,pv,attended,shape);
+                if (!attendedOK) { [lock unlock];return 0; }
                 encodeLinear(command,attended,w[3],projected,rows);
                 if (!encodePoint(command,x,projected,rows*hidden,2)
-                    ||!encodeNorm(command,x,gamma,(hidden+dim*2)*4,norm,rows,hidden,eps)) { [lock unlock];return 0; }
+                    ||!encodeNorm(command,x,gamma,gammaOffset+(hidden+dim*2)*4,norm,rows,hidden,eps)) { [lock unlock];return 0; }
                 encodeLinear(command,norm,w[4],gate,rows);encodeLinear(command,norm,w[5],up,rows);
                 if (!encodePoint(command,gate,up,rows*intermediate,1)) { [lock unlock];return 0; }
                 encodeLinear(command,gate,w[6],projected,rows);
                 if (!encodePoint(command,x,projected,rows*hidden,2)) { [lock unlock];return 0; }
-                // Bound live weight resources on discrete GPUs instead of retaining all 28 layers in one submission.
+                // Flush before reusing any upload slots, and bound the number
+                // of outstanding attention tiles even with fully cached weights.
+                if (!staged && (index+1)%4 && index+1<count) continue;
                 [command commit];[command waitUntilCompleted];
+                batch=nil;
                 if (command.status!=MTLCommandBufferStatusCompleted) { [lock unlock];return 0; }
                 for (size_t j=0;j<7;++j) {
                     if (admit[j] && w[j].data.length<=weightBudget-weightBytes) {
@@ -533,7 +637,7 @@ int yue2_metal_stack(const float *input,float *out,const GpuLayer *layers,size_t
             [blit copyFromBuffer:x sourceOffset:0 toBuffer:result.data destinationOffset:0 size:rows*hidden*4];
             [blit endEncoding];ok=finish(command,result,out,rows,hidden,hidden);
         }
-        [lock unlock];return ok;
+        [lock unlock];return ok ? (fast ? 2 : 1) : 0;
     }
 }
 
@@ -542,6 +646,13 @@ int yue2_metal_vector_default(void) {
     initialize();return queue && vectorBudget>=((size_t)2<<30);
 }
 typedef struct { uint32_t rows,cols,dtype,bf16; } VectorShape;
+static void dispatchVector(id<MTLComputeCommandEncoder> encoder,VectorShape shape) {
+    BOOL packed=shape.dtype==0 && shape.cols%128==0 && bf16Vector.threadExecutionWidth==32;
+    [encoder setBytes:&shape length:sizeof(shape) atIndex:3];
+    [encoder setComputePipelineState:packed ? bf16Vector : weightVector];
+    size_t groups=packed ? (shape.rows+3)/4 : shape.rows;
+    [encoder dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+}
 int yue2_metal_vector(const float *input,const uint8_t *raw,size_t mapping,int dtype,
     int rounded,int priority,float *out,size_t rows,size_t cols) {
     initialize();if (!queue) return 0;
@@ -558,8 +669,10 @@ int yue2_metal_vector(const float *input,const uint8_t *raw,size_t mapping,int d
         MPSMatrix *x=matrix(input,1,cols,cols,YES,48);
         MPSMatrix *result=matrix(out,1,rows,rows,NO,49);
         if (!command||!x||!result) { [lock unlock];return 0; }
+        // Protect transformer weights on small caches. On larger ones,
+        // waiting for a half-full cache would stream the vocabulary forever.
         if (!weight) admit=length<=vectorBudget-vectorBytes
-            && (priority!=2 || vectorBytes>=vectorBudget/2);
+            && (priority!=2 || vectorBytes>=vectorBudget/2 || vectorBudget-length>=((size_t)3<<30));
         // A large uncached vocabulary streams bounded panels, avoiding two
         // complete GPU copies alongside the protected transformer weights.
         size_t panel=(!weight&&!admit) ? MAX((size_t)1,((size_t)128<<20)/(cols*(dtype==1 ? 4 : 2))) : rows;
@@ -584,9 +697,8 @@ int yue2_metal_vector(const float *input,const uint8_t *raw,size_t mapping,int d
             if (!encoder) { [lock unlock];return 0; }
             VectorShape shape={(uint32_t)tile,(uint32_t)cols,(uint32_t)dtype,(uint32_t)rounded};
             [encoder setBuffer:active offset:0 atIndex:0];[encoder setBuffer:x.data offset:0 atIndex:1];
-            [encoder setBuffer:result.data offset:start*4 atIndex:2];[encoder setBytes:&shape length:sizeof(shape) atIndex:3];
-            [encoder setComputePipelineState:weightVector];
-            [encoder dispatchThreadgroups:MTLSizeMake(tile,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            [encoder setBuffer:result.data offset:start*4 atIndex:2];
+            dispatchVector(encoder,shape);
             [encoder endEncoding];
             if (start+tile==rows) ok=finish(command,result,out,1,rows,rows);
             else {
@@ -605,9 +717,9 @@ int yue2_metal_vector(const float *input,const uint8_t *raw,size_t mapping,int d
 typedef struct { uint32_t keys,capacity,heads,kv,dim,groups;float scale; } CachedAttentionShape;
 static BOOL encodeCachedAttention(id<MTLCommandBuffer> command,id<MTLBuffer> query,
     id<MTLBuffer> context,id<MTLBuffer> output,CachedAttentionShape shape) {
-    BOOL split=shape.keys>4096;
-    if ((split && (!cachedAttentionParts||!cachedAttentionMerge)) || (!split&&!cachedAttention)) return NO;
-    size_t parts=(shape.keys+1023)/1024;
+    BOOL split=shape.keys>256;
+    if (!cachedAttention || (split&&!cachedAttentionMerge)) return NO;
+    size_t parts=(shape.keys+255)/256;
     id<MTLBuffer> partials=split ? buffer(18,shape.heads*parts*(shape.dim+2)*4,MTLResourceStorageModePrivate) : nil;
     if (split&&!partials) return NO;
     id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
@@ -615,8 +727,8 @@ static BOOL encodeCachedAttention(id<MTLCommandBuffer> command,id<MTLBuffer> que
     [encoder setBuffer:query offset:0 atIndex:0];[encoder setBuffer:context offset:0 atIndex:1];
     [encoder setBuffer:split ? partials : output offset:0 atIndex:2];
     [encoder setBytes:&shape length:sizeof(shape) atIndex:3];
-    [encoder setComputePipelineState:split ? cachedAttentionParts : cachedAttention];
-    [encoder dispatchThreadgroups:MTLSizeMake(shape.heads,split ? parts : 1,1)
+    [encoder setComputePipelineState:cachedAttention];
+    [encoder dispatchThreadgroups:MTLSizeMake(shape.heads,parts,1)
         threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     [encoder endEncoding];
     if (split) {
@@ -710,9 +822,8 @@ static BOOL encodeVector(id<MTLCommandBuffer> command,id<MTLBuffer> input,
     if (!encoder) return NO;
     VectorShape shape={(uint32_t)w->rows,(uint32_t)w->cols,(uint32_t)w->dtype,(uint32_t)w->rounded};
     [encoder setBuffer:weight offset:0 atIndex:0];[encoder setBuffer:input offset:0 atIndex:1];
-    [encoder setBuffer:output offset:0 atIndex:2];[encoder setBytes:&shape length:sizeof(shape) atIndex:3];
-    [encoder setComputePipelineState:weightVector];
-    [encoder dispatchThreadgroups:MTLSizeMake(w->rows,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [encoder setBuffer:output offset:0 atIndex:2];
+    dispatchVector(encoder,shape);
     [encoder endEncoding];return YES;
 }
 int yue2_metal_ar_stack(const float *input,float *out,float *shadow,const GpuLayer *layers,
@@ -762,17 +873,9 @@ int yue2_metal_ar_stack(const float *input,float *out,float *shadow,const GpuLay
             }
         }
         // Cached layer runs need no weight staging, so submit them together.
-        // Separate norm slices keep CPU uploads from overwriting queued work.
         size_t gammaWidth=hidden*2+dim*2;
-        id<MTLBuffer> gamma=buffer(24,count*gammaWidth*4,hostStorage());
+        id<MTLBuffer> gamma=layerNorms(layers,count,hidden,dim);
         if (!gamma) { [lock unlock];return 0; }
-        float *allGamma=gamma.contents;
-        for (size_t index=0;index<count;++index) {
-            const GpuLayer *layer=layers+index;float *g=allGamma+index*gammaWidth;
-            memcpy(g,layer->norms[0],hidden*4);memcpy(g+hidden,layer->norms[1],dim*4);
-            memcpy(g+hidden+dim,layer->norms[2],dim*4);memcpy(g+hidden+dim*2,layer->norms[3],hidden*4);
-        }
-        if (gamma.storageMode==MTLStorageModeManaged) [gamma didModifyRange:NSMakeRange(0,count*gammaWidth*4)];
         BOOL ok=YES;
         id<MTLCommandBuffer> command=nil;
         for (size_t index=0;index<count&&ok;++index) {
@@ -846,7 +949,7 @@ int yue2_metal_ar_stack(const float *input,float *out,float *shadow,const GpuLay
                     memcpy(shadow,saved.data.contents,count*2*kwidth*4);
                     // Managed CPU and GPU copies must agree before a later CPU
                     // append touches a neighbouring part of the same page.
-                    for (size_t index=0;index<count;++index) {
+                    for (size_t index=0;index<count&&!device.hasUnifiedMemory;++index) {
                         Yue2Context *entry=arContexts[[NSString stringWithFormat:@"%zu/%zu",cache,index]];
                         uint16_t *target=entry.data.contents;
                         for (size_t head=0;head<kv;++head) {

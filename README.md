@@ -45,7 +45,24 @@ Set `YUE2_BACKEND=cpu` to force CPU execution, or `YUE2_AR=cpu` to use Accelerat
 
 The VAE graph cache is bounded to four tile shapes per decoder and releases with the VAE. FP32 weights, exact convolution padding and natural output lengths remain unchanged. CPU execution retains the matrix-based decoder.
 
-Single-token Metal attention supports the model's full 24,576-token context using bounded softmax partitions beyond 4,096 keys. Growing autoregressive KV caches have a separate memory budget (at most 3 GiB, further bounded by physical and recommended GPU memory), reserve request capacity when it fits, and release when their Rust cache drops. Smaller-memory devices retain the fallback when active caches cannot fit; visible context is never shortened.
+Single-token Metal attention runs from the first token and splits the full visible context into parallel groups of up to 256 keys. A second pass combines the results using a global softmax when more than one group is needed. The context limit remains 24,576 tokens. Growing autoregressive KV caches use a separate budget of at most 3 GiB, further bounded by physical and recommended GPU memory. The caches reserve request capacity when it fits and release when their Rust cache drops.
+
+On Macs with at least 24 GiB of unified memory, the default GPU cache for converted matrices can use up to 6 GiB. This lets the 5.25 GiB of acoustic transformer weights stay resident across the 64 evaluations in a default render. Use `YUE2_GPU_CACHE_MB` to trade speed for a smaller cache. This setting also limits the separate cache for single-token weights.
+
+### Acoustic synthesis speed
+
+`generate` uses 32 midpoint steps by default. For faster previews, use `--ode-steps 16` or `--ode-steps 24`. This overrides only the step count in `--config`. Each step runs the acoustic transformer twice. Fewer steps leave the score and semantic sampling settings unchanged and may affect audio quality.
+
+```sh
+cargo run --release -- generate --ode-steps 16 --output outputs/preview
+cargo run --release -- generate --plan outputs/preview --output outputs/final
+```
+
+The second command reuses the preview's score and runs semantic generation again. For an exact comparison on identical semantic tokens, call `Pipeline::synthesize` with the same `SemanticResult` after changing `generation_config.ode_steps`.
+
+For complete songs that fit in one acoustic chunk, `generate` reuses the conditional KV cache from semantic generation. Staged synthesis, truncated generations and multi-chunk songs rebuild the acoustic context from the supplied tokens. On macOS 15 or later with Apple GPU family 9 or newer, eligible acoustic layers use BF16 scaled dot product attention via MPSGraph. Set `YUE2_ATTENTION=tiled` to select the original tiled Metal attention. The two paths can produce slightly different latents.
+
+To compare performance, run the same request with `--release`, the same checkpoints and a fresh output directory for each run. Check `result.json` for stage timings, token counts and audio duration. The reported `e2e_seconds` covers generation through VAE decoding and excludes checkpoint verification and file export. Run `cargo test --release -- --include-ignored` on a Mac supporting fused attention to check all GPU kernels. On older Metal devices add `--skip fused_acoustic_layer`.
 
 The [YuE2 Music for Rust skill](skills/yue2-music-rs/SKILL.md) guides an LLM through native generation, score editing, instrumental voice transfer, ABC covers and local listening comparisons. Build its CPU-only helpers with `cargo build --release --bins --examples`; run `cargo run --release --example music_tools -- --help` for score inspection, comparison, chord removal, instrumental conversion and listening bundles. The skill and helpers need no Python or additional Cargo dependencies. To make the skill discoverable in Codex, copy or symlink `skills/yue2-music-rs` into your local skills directory and keep the Rust checkout available.
 

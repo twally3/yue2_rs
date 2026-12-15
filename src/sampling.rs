@@ -22,15 +22,26 @@ impl Generator {
         }
         Self { state, next: 624 }
     }
+    fn twist(&mut self) {
+        fn mix(a: u32, b: u32) -> u32 {
+            let bits = (a & 0x80000000) | (b & 0x7fffffff);
+            (bits >> 1) ^ if bits & 1 == 1 { 0x9908b0df } else { 0 }
+        }
+        // Split at the MT19937 wrap points so the hot loops vectorize.
+        // The second range consumes already updated words from the first.
+        let s = &mut self.state;
+        for i in 0..227 {
+            s[i] = s[i + 397] ^ mix(s[i], s[i + 1]);
+        }
+        for i in 227..623 {
+            s[i] = s[i - 227] ^ mix(s[i], s[i + 1]);
+        }
+        s[623] = s[396] ^ mix(s[623], s[0]);
+        self.next = 0;
+    }
     pub fn next_u32(&mut self) -> u32 {
         if self.next == 624 {
-            for i in 0..624 {
-                let bits = (self.state[i] & 0x80000000) | (self.state[(i + 1) % 624] & 0x7fffffff);
-                self.state[i] = self.state[(i + 397) % 624]
-                    ^ (bits >> 1)
-                    ^ if bits & 1 == 1 { 0x9908b0df } else { 0 };
-            }
-            self.next = 0;
+            self.twist();
         }
         let mut y = self.state[self.next];
         self.next += 1;
@@ -44,13 +55,11 @@ impl Generator {
         // Tempering does not change MT state; only twists and the index matter.
         while count > 0 {
             if self.next == 624 {
-                self.next_u32();
-                count -= 1;
-            } else {
-                let skip = (624 - self.next).min(count);
-                self.next += skip;
-                count -= skip;
+                self.twist();
             }
+            let skip = (624 - self.next).min(count);
+            self.next += skip;
+            count -= skip;
         }
     }
     pub fn uniform_f32(&mut self) -> f32 {
@@ -229,6 +238,22 @@ pub fn generate(
     scale: f32,
     legacy: bool,
 ) -> Result<Generated> {
+    Ok(generate_with_cache(
+        model, prefix, sampling, seed, phase, negative, scale, legacy,
+    )?
+    .0)
+}
+
+pub(crate) fn generate_with_cache(
+    model: &Model,
+    prefix: &[usize],
+    sampling: &Sampling,
+    seed: u64,
+    phase: Phase,
+    negative: Option<&[usize]>,
+    scale: f32,
+    legacy: bool,
+) -> Result<(Generated, crate::model::Cache)> {
     sampling.validate()?;
     if prefix.len() + sampling.max_tokens > CONTEXT
         || negative.is_some_and(|n| n.len() + sampling.max_tokens > CONTEXT)
@@ -285,10 +310,37 @@ pub fn generate(
             }
         }
     }
-    Ok(Generated {
-        tokens,
-        truncated,
-        seconds: start.elapsed().as_secs_f64(),
-        prefill_seconds,
-    })
+    Ok((
+        Generated {
+            tokens,
+            truncated,
+            seconds: start.elapsed().as_secs_f64(),
+            prefill_seconds,
+        },
+        cache,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt19937_preserves_stream_across_wraps_and_vocabulary_skips() {
+        let mut rng = Generator::new(5489);
+        let mut cursor = 0;
+        for (index, expected) in [
+            (0, 3499211612),
+            (226, 3922754098),
+            (227, 2397746050),
+            (623, 4020325887),
+            (624, 4178893912),
+            (625, 610818241),
+            (184704 * 2, 4074102534),
+        ] {
+            rng.discard(index - cursor);
+            assert_eq!(rng.next_u32(), expected, "word {index}");
+            cursor = index + 1;
+        }
+    }
 }

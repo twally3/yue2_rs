@@ -530,7 +530,7 @@ impl Model {
         }
         let mut x = self.embed(ids)?;
         let rotary = Rotary::new(cache.length, ids.len(), &self.config);
-        if ids.len() == 1 && cache.length >= 255 {
+        if ids.len() == 1 {
             let layers: Option<Vec<_>> = self
                 .layers
                 .iter()
@@ -613,6 +613,7 @@ impl Model {
         state: &Tensor,
         cache: &Cache,
         rotary: &Rotary,
+        position: &Tensor,
         raw_t: f64,
         nar_cond_end: usize,
     ) -> Tensor {
@@ -637,14 +638,10 @@ impl Model {
             *v = round_bf16(silu(*v));
         }
         let time = self.time_out.apply(&time);
-        for r in 0..n {
-            for i in 0..c.hidden_size {
-                let pe = round_bf16(
-                    self.latent_position
-                        .get(r.min(c.max_latent_frames - 1) * c.hidden_size + i),
-                );
-                let v = &mut x.data[r * c.hidden_size + i];
-                *v = round_bf16(round_bf16(*v + time.data[i]) + pe);
+        for (r, row) in x.data.chunks_exact_mut(c.hidden_size).enumerate() {
+            let pe = position.row(r.min(position.rows - 1));
+            for ((v, &t), &p) in row.iter_mut().zip(&time.data).zip(pe) {
+                *v = round_bf16(round_bf16(*v + t) + p);
             }
         }
         let visible = if nar_cond_end > 0 {
@@ -703,9 +700,17 @@ impl Model {
         seed: u64,
         steps: usize,
     ) -> Result<Tensor> {
-        // Sequential AR matrices are no longer needed in the acoustic stage.
-        tensor::clear_weight_cache();
-        tensor::clear_gpu_weight_cache();
+        self.synthesize_with_cache(prefix, codec, seed, steps, None)
+    }
+
+    pub(crate) fn synthesize_with_cache(
+        &self,
+        prefix: &[usize],
+        codec: &[usize],
+        seed: u64,
+        steps: usize,
+        conditional: Option<Cache>,
+    ) -> Result<Tensor> {
         if self.config.latent_dim != 64
             || codec.is_empty()
             || codec.iter().any(|&t| t >= protocol::CODEC_SIZE)
@@ -726,36 +731,68 @@ impl Model {
         let noise = rng.normal_tensor(codec.len(), 64);
         let mut out = Tensor::zeros(0, 64);
         let total = codec.len().div_ceil(size);
+        // For a complete single chunk the AR cache already contains the
+        // prefix and every codec ID. The sampled end marker was never fed
+        // back to the transformer. Append it before releasing the AR weights.
+        let mut ready = conditional.filter(|cache| {
+            total == 1
+                && cache.length == prefix.len() + codec.len()
+                && cache.length < cache.capacity
+        });
+        if let Some(cache) = &mut ready {
+            self.hidden(&[protocol::MUSIC_END], cache)?;
+        }
+        tensor::clear_weight_cache();
+        tensor::clear_gpu_weight_cache();
         let dt = 1. / steps as f32;
         for (chunk_index, start) in (0..codec.len()).step_by(size).enumerate() {
             let end = (start + size).min(codec.len());
-            let mut ids = prefix.to_vec();
-            ids.extend(
-                codec[start..end]
-                    .iter()
-                    .map(|&t| t + protocol::CODEC_OFFSET),
-            );
-            ids.push(protocol::MUSIC_END);
             eprintln!(
                 "Acoustic chunk {}/{}: {} frames",
                 chunk_index + 1,
                 total,
                 end - start
             );
-            let (cache, _) = self.prefill(&ids, ids.len(), false)?;
-            tensor::clear_gpu_weight_cache();
+            let cache = if let Some(cache) = ready.take() {
+                cache
+            } else {
+                let mut ids = prefix.to_vec();
+                ids.extend(
+                    codec[start..end]
+                        .iter()
+                        .map(|&t| t + protocol::CODEC_OFFSET),
+                );
+                ids.push(protocol::MUSIC_END);
+                let (cache, _) = self.prefill(&ids, ids.len(), false)?;
+                tensor::clear_gpu_weight_cache();
+                cache
+            };
             let mut state = noise.slice(start, end).rounded();
             let rotary = Rotary::new(cache.length, state.rows + 2, &self.config);
+            // Every midpoint evaluation uses the same position embeddings.
+            let mut position = Tensor::zeros(
+                (state.rows + 2).min(self.config.max_latent_frames),
+                self.config.hidden_size,
+            );
+            self.latent_position
+                .copy_range(0, position.data.len(), &mut position.data);
+            let position = position.rounded();
             for step in 0..steps {
                 let t = 1. - step as f64 / steps as f64;
                 let raw = logit(t);
-                let first = self.velocity(&state, &cache, &rotary, raw, 0);
+                let first = self.velocity(&state, &cache, &rotary, &position, raw, 0);
                 let mut mid = state.clone();
                 for (i, v) in mid.data.iter_mut().enumerate() {
                     *v = round_bf16(*v - round_bf16(first.data[i] * (dt / 2.)));
                 }
-                let velocity =
-                    self.velocity(&mid, &cache, &rotary, logit(t - 0.5 / steps as f64), 0);
+                let velocity = self.velocity(
+                    &mid,
+                    &cache,
+                    &rotary,
+                    &position,
+                    logit(t - 0.5 / steps as f64),
+                    0,
+                );
                 for (i, v) in state.data.iter_mut().enumerate() {
                     *v = round_bf16(*v - round_bf16(velocity.data[i] * dt));
                 }

@@ -2,7 +2,7 @@
 use crate::{
     Result, audio, invalid,
     json::{self, Value},
-    model::Model,
+    model::{Cache, Model},
     protocol::{self, Cot, GenerationConfig, Sampling, SongRequest},
     sampling::{self, Generated, Phase},
     tensor::Tensor,
@@ -346,6 +346,13 @@ impl Pipeline {
         plan: SymbolicPlan,
         overrides: Option<&Sampling>,
     ) -> Result<SemanticResult> {
+        Ok(self.semantic_with_cache(plan, overrides)?.0)
+    }
+    fn semantic_with_cache(
+        &mut self,
+        plan: SymbolicPlan,
+        overrides: Option<&Sampling>,
+    ) -> Result<(SemanticResult, Cache)> {
         if plan.prefix != protocol::prefix(&plan.request, &self.tokenizer, Some(&plan.abc_ids))? {
             return Err(invalid("Plan prefix disagrees with exact request/ABC IDs"));
         }
@@ -362,7 +369,7 @@ impl Pipeline {
         let sample = overrides
             .cloned()
             .unwrap_or_else(|| self.generation_config.semantic.clone());
-        let generated = sampling::generate(
+        let (generated, cache) = sampling::generate_with_cache(
             self.model()?,
             &plan.prefix,
             &sample,
@@ -373,16 +380,19 @@ impl Pipeline {
             plan.request.cot == Cot::Off,
         )?;
         let time = timing(&generated);
-        Ok(SemanticResult {
-            plan,
-            tokens: generated
-                .tokens
-                .iter()
-                .map(|&i| i - protocol::CODEC_OFFSET)
-                .collect(),
-            timing: time,
-            truncated: generated.truncated,
-        })
+        Ok((
+            SemanticResult {
+                plan,
+                tokens: generated
+                    .tokens
+                    .iter()
+                    .map(|&i| i - protocol::CODEC_OFFSET)
+                    .collect(),
+                timing: time,
+                truncated: generated.truncated,
+            },
+            cache,
+        ))
     }
     pub fn synthesize(&mut self, semantic: &SemanticResult) -> Result<Tensor> {
         if semantic.plan.prefix
@@ -421,12 +431,24 @@ impl Pipeline {
     }
     pub fn generate(&mut self, request: SongRequest) -> Result<SongResult> {
         let start = Instant::now();
-        let cot = request.cot;
-        let scale = request.guidance();
         let plan = self.plan(request, None)?;
-        let semantic = self.generate_semantic(plan, None)?;
+        self.render_plan(plan, start)
+    }
+    pub(crate) fn render_plan(&mut self, plan: SymbolicPlan, start: Instant) -> Result<SongResult> {
+        let cot = plan.request.cot;
+        let scale = plan.request.guidance();
+        // Consume the conditional cache here, before the caller can edit the
+        // tokens. The staged API always rebuilds from the supplied tokens.
+        let (semantic, cache) = self.semantic_with_cache(plan, None)?;
         let nar_start = Instant::now();
-        let latents = self.synthesize(&semantic)?;
+        let steps = self.generation_config.ode_steps;
+        let latents = self.model()?.synthesize_with_cache(
+            &semantic.plan.prefix,
+            &semantic.tokens,
+            semantic.plan.request.seed,
+            steps,
+            (!semantic.truncated).then_some(cache),
+        )?;
         let nar_seconds = nar_start.elapsed().as_secs_f64();
         let vae_start = Instant::now();
         let audio = self.decode(&latents, false)?;

@@ -5,12 +5,135 @@ mod attention_tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires macOS 15 and an Apple family 9 or newer GPU"]
+    fn fused_acoustic_layer_matches_tiled_attention() {
+        // Identity projections, two queries per KV head, a nonempty prefix
+        // and an odd number of frames exercise both packing and unpacking.
+        let (rows, prefix, hidden, dim) = (257, 37, 512, 128);
+        let identity: Vec<f32> = (0..hidden * hidden)
+            .map(|i| f32::from(i % (hidden + 1) == 0))
+            .collect();
+        let zero = vec![0f32; hidden * hidden];
+        let weight = |data: &[f32], rows| GpuWeight {
+            raw: data.as_ptr().cast(),
+            mapping: crate::checkpoint::resource_id(),
+            rows,
+            cols: hidden,
+            dtype: 1,
+            rounded: 1,
+        };
+        let mut rng = crate::sampling::Generator::new(42);
+        let input = rng.normal_tensor(rows, hidden).rounded();
+        let key = rng.normal_tensor(prefix, 2 * dim).rounded();
+        let value = rng.normal_tensor(prefix, 2 * dim).rounded();
+        let ones = vec![1f32; rows * dim / 2];
+        let layer = GpuLayer {
+            weights: [
+                weight(&identity, hidden),
+                weight(&identity, 2 * dim),
+                weight(&identity, 2 * dim),
+                weight(&identity, hidden),
+                weight(&zero, hidden),
+                weight(&zero, hidden),
+                weight(&zero, hidden),
+            ],
+            norms: [ones.as_ptr(); 4],
+            key: key.data.as_ptr(),
+            value: value.data.as_ptr(),
+        };
+        let cache = crate::checkpoint::resource_id();
+        let run = |fused| {
+            let mut out = Tensor::zeros(rows, hidden);
+            let status = unsafe {
+                yue2_metal_stack(
+                    input.data.as_ptr(),
+                    out.data.as_mut_ptr(),
+                    &layer,
+                    1,
+                    rows,
+                    hidden,
+                    4,
+                    2,
+                    dim,
+                    hidden,
+                    prefix,
+                    cache,
+                    1e-6,
+                    ones.as_ptr(),
+                    zero.as_ptr(),
+                    fused,
+                )
+            };
+            assert_eq!(status, 1 + fused, "requested attention path did not run");
+            out
+        };
+        let reference = run(0);
+        let actual = run(1);
+        release_gpu_cache(cache);
+        let error: f32 = actual
+            .data
+            .iter()
+            .zip(&reference.data)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum();
+        let power: f32 = reference.data.iter().map(|v| v * v).sum();
+        assert!(
+            (error / power).sqrt() < 0.01,
+            "relative squared error {}",
+            error / power
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn bf16_vector_matches_scalar_reduction() {
+        assert!(metal_available());
+        // Include a partial group of four output rows and a non-packed width.
+        for cols in [129, 2048, 6144] {
+            let rows = 7;
+            let input: Vec<_> = (0..cols)
+                .map(|i| round_bf16(((i * 23 % 97) as f32 - 48.) * 0.04))
+                .collect();
+            let weights: Vec<_> = (0..rows * cols)
+                .map(|i| (round_bf16(((i * 17 % 101) as f32 - 50.) * 0.06).to_bits() >> 16) as u16)
+                .collect();
+            let mut actual = vec![0.; rows];
+            let ok = unsafe {
+                yue2_metal_vector(
+                    input.as_ptr(),
+                    weights.as_ptr().cast(),
+                    crate::checkpoint::resource_id(),
+                    0,
+                    1,
+                    1,
+                    actual.as_mut_ptr(),
+                    rows,
+                    cols,
+                )
+            };
+            assert_ne!(ok, 0);
+            for (row, w) in weights.chunks_exact(cols).enumerate() {
+                let mut sums = [0f32; 128];
+                for (i, &bits) in w.iter().enumerate() {
+                    sums[i % 128] += f32::from_bits((bits as u32) << 16) * input[i];
+                }
+                for span in [64, 32, 16, 8, 4, 2, 1] {
+                    for i in 0..span {
+                        sums[i] += sums[i + span];
+                    }
+                }
+                assert_eq!(actual[row], sums[0], "row={row}, cols={cols}");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires a Metal device"]
     fn cached_attention_covers_long_context_and_append() {
         assert!(metal_available());
         let (heads, kv) = (4, 2);
         for dim in [64, 128, 256] {
-            for keys in [4096, 4097, 7169, 24576] {
+            for keys in [1, 127, 255, 256, 511, 4096, 4097, 7169, 24576] {
                 let cache = crate::checkpoint::resource_id();
                 let mut key = Tensor::zeros(keys, kv * dim);
                 let mut value = key.clone();
@@ -177,6 +300,7 @@ unsafe extern "C" {
         eps: f32,
         cos: *const f32,
         sin: *const f32,
+        allow_fused: i32,
     ) -> i32;
     fn yue2_metal_cached_attention(
         q: *const f32,
@@ -289,6 +413,7 @@ pub(crate) fn gpu_stack(
             eps,
             cos.data.as_ptr(),
             sin.data.as_ptr(),
+            i32::from(std::env::var("YUE2_ATTENTION").as_deref() != Ok("tiled")),
         )
     };
     (ok != 0).then_some(out)
@@ -308,7 +433,7 @@ pub(crate) fn gpu_ar_stack(
     sin: &Tensor,
 ) -> Option<(Tensor, Vec<f32>)> {
     if x.rows != 1
-        || !(255..24576).contains(&prefix)
+        || prefix >= 24576
         || dim > 256
         || !dim.is_multiple_of(32)
         || !metal_available()
@@ -485,7 +610,7 @@ pub(crate) fn gpu_cached_attention(
     layer: usize,
 ) -> Option<Tensor> {
     if q.rows != 1
-        || !(256..=24576).contains(&k.rows)
+        || !(1..=24576).contains(&k.rows)
         || dim > 256
         || !metal_available()
         || !vector_backend_enabled()
