@@ -1,9 +1,6 @@
-[package]
-name = "yue2_rs"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
+[workspace]
+members = ["native", "sheetsage2", "yue2"]
+resolver = "3"
 
 [profile.release]
 lto = "thin"

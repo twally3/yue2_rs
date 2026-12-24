@@ -17,7 +17,9 @@ filename-safe identifier. `cot` defaults to `full`; use `full`, `melody`, or `of
 `seed` defaults to **831001** and must be an integer in `[0, 2^63)`.
 `abc` contains literal score text; use `--abc-file` for a score on disk.
 The Rust loader does not implement the Python helper's `abc_path`, `tags`, `text`,
-`duration`, `phonemes` or audio-reference conveniences. Use the actual supported fields.
+`duration` or `phonemes` fields. For a recording, pass `--cover-audio FILE` on the
+command line. In this mode, omitting both `--cot` and the request's `cot` selects
+`melody`. See [covers.md](covers.md) for the SheetSage2 workflow.
 
 `cfg_scale` defaults to 1.0 for planned modes and 1.01 for `off`; accepted overrides
 are finite values from 0 through 20. CLI `--cot`, `--seed` and `--abc-file` override
@@ -93,11 +95,11 @@ lyrics/style/score or use a new seed, make a new request and supply the revised 
   --ode-steps 16 --abc-file edits/score.abc --output outputs/edited
 ```
 
-`--plan` cannot be combined with `--request`, `--cot`, `--seed` or `--abc-file`.
+`--plan` cannot be combined with `--request`, `--cot`, `--seed`, `--abc-file` or `--cover-audio`.
 `--config` overrides are not stored in a standalone plan; retain the original
 config file and pass it again when reproducing a plan rendered with custom settings.
 The library also exposes `Pipeline::plan`, `generate_semantic`, `synthesize`,
-`decode`, and `generate`; see `examples/staged.rs` for a Rust API example.
+`decode`, and `generate`; see `yue2/examples/staged.rs` for a Rust API example.
 
 ## Saved artifacts and cached decoding
 

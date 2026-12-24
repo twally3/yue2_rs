@@ -115,18 +115,35 @@ pub struct SongResult {
     pub weights: Value,
     pub timing: Value,
 }
+
+// Direct covers reserve the run directory before saving the transcription.
+// Only the run that created it can pass it on to the artifact writer.
+pub(crate) struct ArtifactDirectory<'a>(&'a Path);
+
+impl<'a> ArtifactDirectory<'a> {
+    pub(crate) fn create(path: &'a Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(path) {
+            Ok(()) => Ok(Self(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(invalid(
+                "Choose a fresh output directory to retain each version",
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 impl SongResult {
     pub fn truncated(&self) -> bool {
         self.semantic.plan.truncated || self.semantic.truncated
     }
     pub fn save_artifacts(&self, directory: impl AsRef<Path>) -> Result<()> {
-        let d = directory.as_ref();
-        if d.exists() {
-            return Err(invalid(
-                "Choose a fresh output directory to retain each version",
-            ));
-        }
-        std::fs::create_dir_all(d)?;
+        self.write_artifacts(ArtifactDirectory::create(directory.as_ref())?)
+    }
+    pub(crate) fn write_artifacts(&self, directory: ArtifactDirectory<'_>) -> Result<()> {
+        let d = directory.0;
         self.semantic.plan.save(d)?;
         audio::save_ids(d.join("semantic.npy"), &self.semantic.tokens)?;
         audio::save_tensor(d.join("latent.npy"), &self.latents)?;

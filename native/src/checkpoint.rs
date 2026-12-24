@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     fs::File,
+    io::{BufReader, Read},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
@@ -14,6 +15,14 @@ use std::{
 
 /// Resolve a local export or download checkpoint data using macOS's system curl.
 pub fn resolve_model(model: &Path, revision: Option<&str>) -> Result<PathBuf> {
+    resolve_model_with_options(model, revision, false)
+}
+
+pub fn resolve_model_with_options(
+    model: &Path,
+    revision: Option<&str>,
+    local_files_only: bool,
+) -> Result<PathBuf> {
     if model.is_dir() {
         return Ok(model.canonicalize()?);
     }
@@ -83,6 +92,9 @@ pub fn resolve_model(model: &Path, revision: Option<&str>) -> Result<PathBuf> {
         {
             return Ok(local.canonicalize()?);
         }
+    }
+    if local_files_only {
+        return Err(invalid(format!("No cached checkpoint for {id} at {rev}")));
     }
     let url = format!("https://huggingface.co/api/models/{id}/revision/{rev}");
     let output = std::process::Command::new("/usr/bin/curl")
@@ -171,7 +183,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> i32;
 }
-pub(crate) fn resource_id() -> usize {
+pub fn resource_id() -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -230,10 +242,10 @@ pub struct Weight {
     pub dtype: DType,
 }
 impl Weight {
-    pub(crate) fn cache_identity(&self) -> (usize, usize, usize) {
+    pub fn cache_identity(&self) -> (usize, usize, usize) {
         (self.map.id, self.offset, self.len())
     }
-    pub(crate) fn raw_bytes(&self) -> &[u8] {
+    pub fn raw_bytes(&self) -> &[u8] {
         &self.map.bytes()[self.offset..self.offset + self.len() * self.dtype.width()]
     }
     pub fn copy_range(&self, start: usize, end: usize, out: &mut [f32]) {
@@ -394,6 +406,17 @@ impl Weights {
             directory: path.to_owned(),
         })
     }
+    /// Share immutable mappings under a prefix, with that prefix stripped.
+    pub fn submodule(&self, prefix: &str) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            tensors: self
+                .tensors
+                .iter()
+                .filter_map(|(name, w)| Some((name.strip_prefix(prefix)?.to_owned(), w.clone())))
+                .collect(),
+        }
+    }
     pub fn tensor(&self, name: &str) -> Result<Weight> {
         self.tensors
             .get(name)
@@ -411,4 +434,31 @@ impl Weights {
         w.expect(shape, name)?;
         Ok(w)
     }
+}
+unsafe extern "C" {
+    fn CC_SHA256_Init(context: *mut u32) -> i32;
+    fn CC_SHA256_Update(context: *mut u32, data: *const u8, len: u32) -> i32;
+    fn CC_SHA256_Final(digest: *mut u8, context: *mut u32) -> i32;
+}
+pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
+    let mut file = BufReader::new(File::open(path)?);
+    let mut context = [0u32; 28];
+    unsafe {
+        CC_SHA256_Init(context.as_mut_ptr());
+    }
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        unsafe {
+            CC_SHA256_Update(context.as_mut_ptr(), buffer.as_ptr(), n as u32);
+        }
+    }
+    let mut digest = [0u8; 32];
+    unsafe {
+        CC_SHA256_Final(digest.as_mut_ptr(), context.as_mut_ptr());
+    }
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }

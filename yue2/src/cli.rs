@@ -1,6 +1,6 @@
 use crate::{
     Result, audio, invalid, json,
-    pipeline::{Pipeline, SymbolicPlan},
+    pipeline::{ArtifactDirectory, Pipeline, SymbolicPlan},
     protocol::{Cot, SongRequest},
 };
 use std::{collections::BTreeMap, path::PathBuf};
@@ -15,7 +15,7 @@ pub fn run(default_command: &str) -> Result<i32> {
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!(
-                "YuE2 native macOS inference\n\nUsage: yue2_rs [generate|plan|decode] --output PATH [OPTIONS]\n\n  --request FILE          JSON song request (default examples/song.json)\n  --abc-file FILE         External ABC score\n  --cot full|melody|off    Symbolic planning mode\n  --model PATH_OR_ID      YuE2-3B checkpoint (default m-a-p/YuE2-3B)\n  --vae PATH_OR_ID        Stereo VAE checkpoint (default m-a-p/YuE2-Vae)\n  --revision COMMIT       Pin the transformer revision\n  --vae-revision COMMIT   Pin the VAE revision\n  --seed INTEGER          Request-local seed\n  --config FILE           Native generation configuration overrides\n  --ode-steps N           Acoustic midpoint steps (overrides config, default 32)\n  --plan DIRECTORY        Restore an exact saved plan for generation\n  --latent FILE           FP32 latent.npy for decode\n  --vae-core-frames N      Decoder tile size (default 512)\n\nRun cargo run --release --example generate -- --output outputs/create"
+                "YuE2 native macOS inference\n\nUsage: yue2_rs [generate|plan|decode] --output PATH [OPTIONS]\n\n  --request FILE          JSON song request (default yue2/examples/song.json)\n  --abc-file FILE         External ABC score\n  --cover-audio FILE      Transcribe audio before plan or generate (default melody)\n  --sheetsage-model ID    SheetSage2 adapter path or Hub ID\n  --sheetsage-revision ID Pin the adapter revision\n  --mert-model ID         MERT-v2-FullSong path or Hub ID\n  --cot full|melody|off    Symbolic planning mode\n  --model PATH_OR_ID      YuE2-3B checkpoint (default m-a-p/YuE2-3B)\n  --vae PATH_OR_ID        Stereo VAE checkpoint (default m-a-p/YuE2-Vae)\n  --revision COMMIT       Pin the transformer revision\n  --vae-revision COMMIT   Pin the VAE revision\n  --seed INTEGER          Request-local seed\n  --config FILE           Native generation configuration overrides\n  --ode-steps N           Acoustic midpoint steps (overrides config, default 32)\n  --plan DIRECTORY        Restore an exact saved plan for generation\n  --latent FILE           FP32 latent.npy for decode\n  --vae-core-frames N      Decoder tile size (default 512)\n\nRun cargo run --release --example generate -- --output outputs/create"
             );
             return Ok(0);
         }
@@ -23,6 +23,10 @@ pub fn run(default_command: &str) -> Result<i32> {
             "--output",
             "--request",
             "--abc-file",
+            "--cover-audio",
+            "--sheetsage-model",
+            "--sheetsage-revision",
+            "--mert-model",
             "--cot",
             "--model",
             "--vae",
@@ -45,6 +49,26 @@ pub fn run(default_command: &str) -> Result<i32> {
         if flags.insert(arg, value).is_some() {
             return Err(invalid("Duplicate command-line option"));
         }
+    }
+    let cover = flags.get("--cover-audio");
+    if let Some(source) = cover {
+        if !matches!(command.as_str(), "plan" | "generate")
+            || ["--abc-file", "--plan", "--latent"]
+                .iter()
+                .any(|&k| flags.contains_key(k))
+        {
+            return Err(invalid(
+                "--cover-audio requires plan or generate without --abc-file, --plan or --latent",
+            ));
+        }
+        if !std::path::Path::new(source).is_file() {
+            return Err(invalid(format!("Missing source audio {source}")));
+        }
+    } else if ["--sheetsage-model", "--sheetsage-revision", "--mert-model"]
+        .iter()
+        .any(|&k| flags.contains_key(k))
+    {
+        return Err(invalid("Transcription model options require --cover-audio"));
     }
     let ode_steps = flags
         .get("--ode-steps")
@@ -109,6 +133,42 @@ pub fn run(default_command: &str) -> Result<i32> {
         .get("--config")
         .map(|path| crate::protocol::GenerationConfig::from_json(&json::read(path)?))
         .transpose()?;
+    let cover_dir = if let Some(source) = cover {
+        if request.abc.is_some() {
+            return Err(invalid("A cover source conflicts with request ABC"));
+        }
+        if !flags.contains_key("--cot")
+            && (!flags.contains_key("--request") || input.optional("cot").is_none())
+        {
+            request.cot = Cot::Melody;
+        }
+        if request.cot == Cot::Off {
+            return Err(invalid("--cover-audio requires cot=melody or full"));
+        }
+        let mut model = sheetsage2::ModelOptions::default();
+        if let Some(id) = flags.get("--sheetsage-model") {
+            model.model = id.into();
+        }
+        model.revision = flags.get("--sheetsage-revision").cloned();
+        model.base_model = flags.get("--mert-model").map(PathBuf::from);
+        let options = sheetsage2::Options {
+            melody_only: request.cot == Cot::Melody,
+            ..Default::default()
+        };
+        eprintln!("Transcribing {source} with SheetSage2");
+        let result = sheetsage2::SheetSage2::load(&model)?.transcribe(source, &options)?;
+        let directory = ArtifactDirectory::create(&output)?;
+        let dir = output.join("transcription");
+        result.save(&dir)?;
+        for warning in &result.warnings {
+            eprintln!("SheetSage2: {warning}");
+        }
+        eprintln!("Transcription saved in {}", dir.display());
+        request = request.with_transcription(&result)?;
+        Some(directory)
+    } else {
+        None
+    };
     let mut pipe = Pipeline::from_pretrained_revision(
         model,
         vae,
@@ -146,7 +206,10 @@ pub fn run(default_command: &str) -> Result<i32> {
                 return Ok(i32::from(result.truncated()));
             }
             let song = pipe.generate(request)?;
-            song.save_artifacts(&output)?;
+            match cover_dir {
+                Some(directory) => song.write_artifacts(directory)?,
+                None => song.save_artifacts(&output)?,
+            }
             println!(
                 "{}",
                 json::stringify(&json::object([

@@ -3,5 +3,20 @@
 version = 4
 
 [[package]]
+name = "sheetsage2"
+version = "0.1.0"
+dependencies = [
+ "yue_native",
+]
+
+[[package]]
 name = "yue2_rs"
+version = "0.1.0"
+dependencies = [
+ "sheetsage2",
+ "yue_native",
+]
+
+[[package]]
+name = "yue_native"
 version = "0.1.0"

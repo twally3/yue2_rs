@@ -1,6 +1,6 @@
 ---
 name: yue2-music-rs
-description: Generate songs and instrumentals with the native macOS Rust YuE2 port, retain and edit ABC plans, render ABC covers, and build local listening comparisons. Use for YuE2 music creation, style or lyric changes, reharmonization, melody preservation, and instrumental voice transfer.
+description: Generate songs and instrumentals with the native macOS Rust YuE2 port, cover recordings with SheetSage2, edit ABC scores, and build local listening comparisons. Use for YuE2 music creation, style or lyric changes, reharmonization, melody preservation, and instrumental voice transfer.
 ---
 
 # YuE2 Music for Rust
@@ -11,7 +11,7 @@ require neither Python nor additional Cargo dependencies.
 
 Assume the current working directory is the root of the `yue2_rs` checkout. Every
 command below runs from there, and the CLI resolves its `models/` checkpoint cache
-and its relative `--request`, `--abc-file`, `--plan`, `--latent` and `--output`
+and its relative `--request`, `--cover-audio`, `--abc-file`, `--plan`, `--latent` and `--output`
 paths against the current directory. Verify the release binary before anything else:
 
 ```sh
@@ -34,7 +34,7 @@ test -x ./target/release/examples/music_tools \
 ```
 
 If it is absent, carry on with generation through `./target/release/yue2_rs`, and
-omit score inspection, comparison, chord stripping, instrumental voice transfer and
+omit helper-based inspection, comparison, chord stripping, instrumental voice transfer and
 listening bundles. Say plainly which steps were skipped for want of the helper, and
 never report a skipped check as passed. Offer `cargo build --release --example
 music_tools` and let the user decide. Read [setup.md](references/setup.md) for
@@ -57,10 +57,14 @@ the file on its own.
 | ABC melody cover | Inspect native ABC, strip chords, render with `cot: "melody"` |
 | Reharmonize or change style, lyrics, tempo or structure | Retain a baseline, edit a copy, submit it as new ABC/text |
 | Compare recordings | Build a local listening bundle with `music_tools listen` |
-| Cover an audio recording | Obtain ABC externally, then use the ABC workflow; see [covers.md](references/covers.md) |
+| Cover an audio recording | Follow [covers.md](references/covers.md) to review SheetSage2 ABC or use `--cover-audio` directly |
 
-YuE2 writes the initial score unless the user provides one or explicitly asks the
-agent to compose it. Keep generation sequential on this Mac and retain original
+For a recording, use SheetSage2 to extract the score. Choose melody for a new
+arrangement or full to retain transcribed chords. Supply the target style and
+lyrics separately. For text-only requests, YuE2 writes the initial score unless
+the user explicitly asks the agent to compose it.
+
+Keep generation sequential on this Mac and retain original
 outputs before editing. Use default BF16 inference and FP32 VAE decoding, and pass
 `--ode-steps 16` on every `generate` run: 16 is the default for this skill, the
 runtime's own default is 32, and the step count changes acoustic detail only, never

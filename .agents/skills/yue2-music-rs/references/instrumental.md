@@ -21,7 +21,10 @@ automatically switch to agent composition. An explicitly requested retry may use
 a new seed while retaining the failed plan.
 
 For user-provided ABC, begin with `music_tools inspect`, then convert that score;
-do not recompose it. The same applies to an externally transcribed audio reference.
+do not recompose it. For a recording, first [transcribe and review it with
+SheetSage2](covers.md). Use the reviewed ABC in place of `outputs/planning/score.abc`
+above. Direct `--cover-audio` keeps the voice assignments, so use the separate
+conversion step to transfer Vocal to Ins.
 If the user explicitly requests agent composition, write native two-voice ABC,
 validate it, then use the conversion and generation steps.
 

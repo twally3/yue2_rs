@@ -60,6 +60,21 @@ pub struct SongRequest {
     pub id: String,
 }
 impl SongRequest {
+    /// Supply the same external ABC and conditioning mode as the two-stage cover workflow.
+    pub fn with_transcription(mut self, source: &sheetsage2::Transcription) -> Result<Self> {
+        if self.abc.is_some() {
+            return Err(invalid("Request already contains an ABC score"));
+        }
+        self.abc = Some(source.score()?.to_owned());
+        self.cot = if source.melody_only {
+            Cot::Melody
+        } else {
+            Cot::Full
+        };
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn from_json(v: &Value) -> Result<Self> {
         let cfg = match v.optional("cfg_scale") {
             None | Some(Value::Null) => None,
